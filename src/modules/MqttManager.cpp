@@ -1395,6 +1395,15 @@ void MqttManager::handleIncomingMessage(const char *topic, const uint8_t *payloa
         return;
     }
     String suffix = t.substring(base_topic.length());
+    if (ha_panel_ && suffix.startsWith("/panel/")) {
+        // Panel payloads are up to the ingress capacity; parse the raw bytes,
+        // not the 31-character command copy above.
+        if (ha_panel_->applyMessage(suffix.c_str(), payload, length) ==
+            HaPanelState::ApplyResult::Invalid) {
+            LOGD("MQTT", "ignored invalid panel message on %s", suffix.c_str());
+        }
+        return;
+    }
     if (!suffix.startsWith("/command/")) {
         return;
     }
@@ -1683,6 +1692,11 @@ void MqttManager::updateOtaQuiesceState() {
 }
 
 void MqttManager::poll(MqttRuntimeState &runtime_state) {
+    if (ha_panel_) {
+        // Reflects the previous pass; one poll of lag is harmless for the UI.
+        ha_panel_->setLinkUp(mqtt_connected_);
+        ha_panel_->tick(millis());
+    }
     processIncomingCommands();
     auto note_connect_failure = [&](int rc) {
         if (mqtt_connect_attempts_ < UINT32_MAX) {
@@ -1714,6 +1728,13 @@ void MqttManager::poll(MqttRuntimeState &runtime_state) {
         char subscribe_topic[kTopicBufferSize];
         snprintf(subscribe_topic, sizeof(subscribe_topic), "%s/command/#", mqtt_base_topic_.c_str());
         subscribeTopic(subscribe_topic);
+        if (ha_panel_) {
+            snprintf(subscribe_topic, sizeof(subscribe_topic), "%s/panel/set/#",
+                     mqtt_base_topic_.c_str());
+            subscribeTopic(subscribe_topic);
+            // Ask Home Assistant for the current tiles of this new session.
+            ha_panel_->requestSync();
+        }
 
         char will_topic[kTopicBufferSize];
         build_availability_topic(will_topic, sizeof(will_topic), mqtt_base_topic_);
@@ -1913,6 +1934,39 @@ void MqttManager::poll(MqttRuntimeState &runtime_state) {
     }
     if (mqtt_connected_ && events_due) {
         publishQueuedEvents(kMaxQueuedEventPublishesPerPoll);
+    }
+    if (mqtt_connected_) {
+        publishHaPanelOutbox();
+    }
+}
+
+void MqttManager::publishHaPanelOutbox() {
+    if (!ha_panel_) {
+        return;
+    }
+    char topic[kTopicBufferSize];
+    if (ha_panel_->takeSyncRequest()) {
+        snprintf(topic, sizeof(topic), "%s/panel/sync", mqtt_base_topic_.c_str());
+        if (publishMessage(topic, "request", false)) {
+            // Starts the response timeout that drives the time card outline.
+            ha_panel_->noteSyncSent(millis());
+        } else {
+            ha_panel_->requestSync();  // Retry on the next pass.
+        }
+    }
+    const uint32_t presses = ha_panel_->takePresses();
+    for (size_t i = 0; i < HaPanelState::kMaxTiles; ++i) {
+        if ((presses & (1u << i)) == 0) {
+            continue;
+        }
+        snprintf(topic, sizeof(topic), "%s/panel/event/tile/%u",
+                 mqtt_base_topic_.c_str(), static_cast<unsigned>(i + 1));
+        // QoS 1: a tap must reach Home Assistant even across a brief stall.
+        if (publishMessageQos(topic, "press", false, 1) >= 0) {
+            LOGI("MQTT", "panel tile %u pressed", static_cast<unsigned>(i + 1));
+        } else {
+            LOGW("MQTT", "panel tile %u press not sent", static_cast<unsigned>(i + 1));
+        }
     }
 }
 

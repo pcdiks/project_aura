@@ -41,6 +41,10 @@ void UiRenderLoop::process(UiController &owner, uint32_t now_ms) {
         return;
     }
 
+    owner.ha_panel_.poll(now_ms,
+                         owner.current_screen_id == SCREEN_ID_PAGE_MAIN_PRO &&
+                             owner.pending_screen_id == 0);
+
     bool did_update = false;
     if (owner.temp_offset_ui_dirty) {
         owner.update_temp_offset_label();
