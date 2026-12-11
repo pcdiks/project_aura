@@ -10,6 +10,8 @@
 #include "config/AppData.h"
 #include "config/AppConfig.h"
 #include "core/ConnectivityRuntime.h"
+#include "core/HaPanelState.h"
+#include "ui/UiHaPanel.h"
 #include "core/MqttRuntimeState.h"
 #include "core/NetworkCommandQueue.h"
 #include "modules/DisplayThresholds.h"
@@ -42,6 +44,7 @@ struct UiContext {
     MqttManager &mqttManager;
     ConnectivityRuntime &connectivityRuntime;
     MqttRuntimeState &mqttRuntimeState;
+    HaPanelState &haPanelState;
     WebUiBridge &webUiBridge;
     DisplayThresholdManager &displayThresholds;
     NetworkCommandQueue &networkCommandQueue;
@@ -946,6 +949,8 @@ private:
     MqttManager &mqttManager;
     ConnectivityRuntime &connectivityRuntime;
     MqttRuntimeState &mqttRuntimeState;
+    HaPanelState &haPanelState;
+    UiHaPanel ha_panel_;
     WebUiBridge &webUiBridge;
     DisplayThresholdManager &displayThresholds;
     NetworkCommandQueue &networkCommandQueue;

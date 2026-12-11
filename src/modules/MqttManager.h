@@ -15,6 +15,7 @@
 #include <mqtt_client.h>
 #include "config/AppConfig.h"
 #include "config/AppData.h"
+#include "core/HaPanelState.h"
 #include "core/MqttCommandIngressQueue.h"
 #include "core/MqttRuntimeState.h"
 #include "modules/MqttRuntime.h"
@@ -31,6 +32,7 @@ public:
                MqttRuntimeState &runtime_state);
     void poll(MqttRuntimeState &runtime_state);
 
+    void setHaPanelState(HaPanelState *state) { ha_panel_ = state; }
     void syncWithWifi();
     void requestReconnect();
     void setUserEnabled(bool enabled);
@@ -143,6 +145,7 @@ private:
     void publishDiscovery(const MqttRuntimeSnapshot &runtime);
     void publishState(const MqttRuntimeSnapshot &runtime);
     void publishQueuedEvents(size_t max_events);
+    void publishHaPanelOutbox();
     void updateOtaQuiesceState();
     void lockCommandContext() const;
     void unlockCommandContext() const;
@@ -162,6 +165,7 @@ private:
     StorageManager *storage_ = nullptr;
     AuraNetworkManager *network_ = nullptr;
     MqttRuntimeState *runtime_state_ = nullptr;
+    HaPanelState *ha_panel_ = nullptr;
     esp_mqtt_client_handle_t client_ = nullptr;
     std::atomic<bool> ui_dirty_{false};
     std::atomic<esp_mqtt_client_handle_t> mqtt_active_client_{nullptr};

@@ -24,6 +24,7 @@
 #include "Gt911Hardware.h"
 #include "Gt911Config.h"
 #include "core/MemoryMonitor.h"
+#include "core/HaPanelState.h"
 #include "core/MqttRuntimeState.h"
 #include "core/NetworkCommandQueue.h"
 #include "core/NetworkPlane.h"
@@ -80,6 +81,7 @@ AuraNetworkManager networkManager;
 MqttManager mqttManager;
 ConnectivityRuntime connectivityRuntime;
 MqttRuntimeState mqttRuntimeState;
+HaPanelState haPanelState;
 ChartsRuntimeState chartsRuntimeState;
 WebRuntimeState webRuntimeState;
 NetworkCommandQueue networkCommandQueue;
@@ -120,6 +122,7 @@ UiContext ui_context{
     mqttManager,
     connectivityRuntime,
     mqttRuntimeState,
+    haPanelState,
     webUiBridge,
     displayThresholds,
     networkCommandQueue,
@@ -714,6 +717,7 @@ void setup()
         hum_offset
     };
 
+    mqttManager.setHaPanelState(&haPanelState);
     AppInit::initManagersAndConfig(init_ctx, boot_action);
     AppInit::initBoardAndPeripherals(init_ctx, board, sensor_i2c_ready);
     if (!panel_i2c_ready) {

@@ -342,6 +342,8 @@ UiController::UiController(const UiContext &context)
       mqttManager(context.mqttManager),
       connectivityRuntime(context.connectivityRuntime),
       mqttRuntimeState(context.mqttRuntimeState),
+      haPanelState(context.haPanelState),
+      ha_panel_(context.haPanelState),
       webUiBridge(context.webUiBridge),
       displayThresholds(context.displayThresholds),
       networkCommandQueue(context.networkCommandQueue),
