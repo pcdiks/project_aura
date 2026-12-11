@@ -32,8 +32,15 @@ MqttManager *g_mqtt = nullptr;
 constexpr size_t kTopicBufferSize = 256;
 constexpr uint32_t kMqttMdnsSuccessCacheMs = 5UL * 60UL * 1000UL;
 constexpr uint32_t kMqttMdnsFailureCacheMs = 60UL * 1000UL;
-constexpr int kMqttConnectTimeoutShortMs = 3000;
-constexpr int kMqttConnectTimeoutSlowMs = 3000;
+// esp-mqtt uses network.timeout_ms for the connect and for every socket write
+// and read. The earlier 3 s came from the PubSubClient era, when a connect
+// blocked the main loop; esp-mqtt connects in its own task, so 3 s now only
+// meant that any Wi-Fi stall over 3 s during a publish aborted the connection.
+// 10 s is the esp-mqtt default (MQTT_NETWORK_TIMEOUT_MS).
+constexpr int kMqttNetworkTimeoutMs = 10000;
+// A state publish that fails while the client stays connected (e.g. no memory
+// to enqueue it) is retried after this delay instead of on every 10 ms pass.
+constexpr uint32_t kMqttStateRetryMs = 5000;
 constexpr uint16_t kMqttKeepaliveSeconds = 120;
 constexpr uint32_t kMqttLivenessHeartbeatMs = 60UL * 1000UL;
 constexpr uint32_t kMqttLivenessTimeoutMs =
@@ -108,12 +115,6 @@ bool should_log_connect_failure(uint32_t failed_attempts) {
          static_cast<uint32_t>(Config::MQTT_RETRY_MEDIUM_ATTEMPTS));
     return long_stage_attempt <= 1 ||
            (long_stage_attempt % kMqttLongRetryLogEveryAttempts) == 0;
-}
-
-int connect_timeout_ms_for_attempts(uint32_t failed_attempts) {
-    return MqttManager::retryStageForAttempts(failed_attempts) >= 1
-               ? kMqttConnectTimeoutSlowMs
-               : kMqttConnectTimeoutShortMs;
 }
 
 uint16_t default_mqtt_port(bool tls_enabled) {
@@ -444,7 +445,7 @@ bool MqttManager::connectTransport(const char *client_id, const char *will_topic
     config.session.last_will.qos = 0;
     config.session.last_will.retain = 1;
     config.session.keepalive = kMqttKeepaliveSeconds;
-    config.network.timeout_ms = connect_timeout_ms_for_attempts(mqtt_connect_attempts_);
+    config.network.timeout_ms = kMqttNetworkTimeoutMs;
     config.network.disable_auto_reconnect = true;
     config.buffer.size = Config::MQTT_BUFFER_SIZE;
     config.buffer.out_size = Config::MQTT_BUFFER_SIZE;
@@ -525,7 +526,7 @@ bool MqttManager::subscribeTopic(const char *topic) {
 }
 
 void MqttManager::resetLiveness(bool tracking, uint32_t now_ms) {
-    mqtt_published_msg_id_.store(0, std::memory_order_release);
+    mqtt_published_acks_.clear();
     mqtt_liveness_tracking_ = tracking;
     mqtt_liveness_msg_id_ = 0;
     mqtt_liveness_last_publish_ms_ = 0;
@@ -533,12 +534,10 @@ void MqttManager::resetLiveness(bool tracking, uint32_t now_ms) {
 }
 
 void MqttManager::consumeLivenessAck(uint32_t now_ms) {
-    const int published_msg_id =
-        mqtt_published_msg_id_.exchange(0, std::memory_order_acq_rel);
-    if (!mqtt_liveness_tracking_ || published_msg_id <= 0) {
+    if (!mqtt_liveness_tracking_ || mqtt_liveness_msg_id_ == 0) {
         return;
     }
-    if (published_msg_id != mqtt_liveness_msg_id_) {
+    if (!mqtt_published_acks_.contains(mqtt_liveness_msg_id_)) {
         return;
     }
     mqtt_liveness_msg_id_ = 0;
@@ -1220,15 +1219,19 @@ void MqttManager::publishState(const MqttRuntimeSnapshot &runtime) {
         mqtt_fail_count_ = 0;
         mqtt_last_publish_ms_ = millis();
     } else {
-        mqtt_fail_count_++;
-        Logger::log(Logger::Warn, "MQTT", "publish failed (%u/%u)",
-                    mqtt_fail_count_, Config::MQTT_MAX_FAILS);
-
-        if (mqtt_fail_count_ >= Config::MQTT_MAX_FAILS) {
-            LOGW("MQTT", "too many failures, disconnecting");
-            stopClient();
-            mqtt_fail_count_ = 0;
+        // A QoS 0 publish fails only when esp-mqtt is not connected or a socket
+        // write failed, and in the latter case esp-mqtt has already aborted the
+        // connection and posted MQTT_EVENT_DISCONNECTED, which poll() turns into
+        // a reconnect. Tearing the client down here as well only rebuilt it
+        // twice; a connection that is up but silent is caught by the liveness
+        // heartbeat.
+        if (mqtt_fail_count_ < UINT8_MAX) {
+            mqtt_fail_count_++;
         }
+        Logger::log(Logger::Warn, "MQTT", "state publish failed (%u in a row), retry in %lu ms",
+                    static_cast<unsigned>(mqtt_fail_count_),
+                    static_cast<unsigned long>(kMqttStateRetryMs));
+        mqtt_last_publish_ms_ = millis() - Config::MQTT_PUBLISH_MS + kMqttStateRetryMs;
     }
 }
 
@@ -1263,8 +1266,9 @@ void MqttManager::publishQueuedEvents(size_t max_events) {
         payload += "\"}";
 
         if (!publishMessage(topic, payload.c_str(), false)) {
-            LOGW("MQTT", "event publish failed, reconnecting");
-            stopClient();
+            // The event stays queued for the next pass. See publishState() for
+            // why a failed QoS 0 publish does not tear the client down here.
+            LOGD("MQTT", "event publish failed, keeping it queued");
             break;
         }
 
@@ -1585,9 +1589,7 @@ void MqttManager::handleEvent(esp_mqtt_event_handle_t event) {
             break;
         }
         case MQTT_EVENT_PUBLISHED: {
-            if (event->msg_id > 0) {
-                mqtt_published_msg_id_.store(event->msg_id, std::memory_order_release);
-            }
+            mqtt_published_acks_.record(event->msg_id);
             break;
         }
         case MQTT_EVENT_ERROR: {

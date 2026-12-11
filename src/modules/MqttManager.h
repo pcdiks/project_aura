@@ -16,6 +16,7 @@
 #include "config/AppConfig.h"
 #include "config/AppData.h"
 #include "core/HaPanelState.h"
+#include "core/MqttAckRing.h"
 #include "core/MqttCommandIngressQueue.h"
 #include "core/MqttRuntimeState.h"
 #include "modules/MqttRuntime.h"
@@ -171,7 +172,7 @@ private:
     std::atomic<esp_mqtt_client_handle_t> mqtt_active_client_{nullptr};
     std::atomic<uint8_t> mqtt_connection_signal_{static_cast<uint8_t>(ConnectionSignal::None)};
     std::atomic<int> mqtt_last_error_rc_{0};
-    std::atomic<int> mqtt_published_msg_id_{0};
+    MqttAckRing mqtt_published_acks_;
     mutable StaticSemaphore_t command_context_mutex_buffer_{};
     mutable SemaphoreHandle_t command_context_mutex_ = nullptr;
 

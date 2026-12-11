@@ -85,9 +85,22 @@
     #define ESP_PANEL_BOARD_LCD_RGB_USE_CONTROL_PANEL       (0) // 0/1. Typically set to 1
 
     /* For refresh panel (RGB) */
-    // Retain the established display timing on both production profiles.
-    // Lower clocks remain experiments, not a qualified Wi-Fi reliability fix.
+    // The 4.3" profile runs at 12 MHz. RGB scan-out reads the whole PSRAM frame
+    // about 39 times a second at 16 MHz, and Wi-Fi/lwIP share that bandwidth:
+    // on a 4.3" board 16 -> 8 -> 16 MHz moved HTTP from 165-203 to 344-587 to
+    // 70-100 KiB/s, and 12 MHz gave a 419 KiB/s median
+    // (docs/HTTP_AP_NO_PHONE_20261102.md). 12 MHz passed a visual check incl.
+    // cold power-on; 10 and 6 MHz showed cyclic colour floods on the ST7262
+    // (docs/HTTP_AP_PHONE_PCLK_20261102.md), so do not go below 12 MHz.
+    // The 7" profile keeps its established 16 MHz timing.
+    #ifndef AURA_HARDWARE_PROFILE_7
+    #define AURA_HARDWARE_PROFILE_7 0
+    #endif
+    #if AURA_HARDWARE_PROFILE_7
     #define ESP_PANEL_BOARD_LCD_RGB_CLK_HZ          (16 * 1000 * 1000)
+    #else
+    #define ESP_PANEL_BOARD_LCD_RGB_CLK_HZ          (12 * 1000 * 1000)
+    #endif
                                                             // To increase the upper limit of the PCLK, see: https://docs.espressif.com/projects/esp-faq/en/latest/software-framework/peripherals/lcd.html#how-can-i-increase-the-upper-limit-of-pclk-settings-on-esp32-s3-while-ensuring-normal-rgb-screen-display
     #define ESP_PANEL_BOARD_LCD_RGB_HPW             (4)
     #define ESP_PANEL_BOARD_LCD_RGB_HBP             (8)
