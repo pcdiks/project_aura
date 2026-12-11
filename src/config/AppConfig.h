@@ -707,7 +707,6 @@ namespace Config {
     constexpr float HUM_OFFSET_STEP = 1.0f;
     constexpr float HUM_OFFSET_MIN = -10.0f;
     constexpr float HUM_OFFSET_MAX = 10.0f;
-    constexpr uint8_t MQTT_MAX_FAILS = 1;
     constexpr uint8_t MQTT_RETRY_SHORT_ATTEMPTS = 6;
     constexpr uint8_t MQTT_RETRY_MEDIUM_ATTEMPTS = 12;
 
