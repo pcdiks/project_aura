@@ -37,6 +37,7 @@ private:
     void close();
     void clearOverlayPointers();
     void buildOverlay();
+    void buildTile(size_t index, int32_t x, int32_t y, int32_t w, int32_t h);
     void render(const HaPanelState::Snapshot &snapshot);
     void onTilePressed(size_t index);
 
@@ -50,11 +51,14 @@ private:
     lv_obj_t *time_card_ = nullptr;
     lv_obj_t *overlay_ = nullptr;
     lv_obj_t *title_label_ = nullptr;
+    lv_obj_t *status_dot_ = nullptr;
     lv_obj_t *status_label_ = nullptr;
     lv_obj_t *tile_btn_[HaPanelState::kMaxTiles] = {};
+    lv_obj_t *tile_icon_[HaPanelState::kMaxTiles] = {};
     lv_obj_t *tile_label_[HaPanelState::kMaxTiles] = {};
     lv_obj_t *tile_state_[HaPanelState::kMaxTiles] = {};
-    lv_obj_t *tile_dot_[HaPanelState::kMaxTiles] = {};
+    lv_obj_t *tile_toggle_[HaPanelState::kMaxTiles] = {};
+    lv_obj_t *tile_spinner_[HaPanelState::kMaxTiles] = {};
     uint32_t pending_until_ms_[HaPanelState::kMaxTiles] = {};
     uint32_t rendered_revision_ = 0;
     bool time_card_rendered_ = false;
