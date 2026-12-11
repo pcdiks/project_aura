@@ -66,7 +66,8 @@ covered by `test/test_ha_panel_state`.
 
 ## Home Assistant automations
 
-Two automations implement the Zolder panel: one publishes tiles, the other
+Two automations implement the Zolder panel (created in Home Assistant on 2026-12-11 as
+`automation.aura_panel_publish_zolder_tiles` and `automation.aura_panel_handle_zolder_taps`): one publishes tiles, the other
 handles taps. Tiles 5 and 6 run the existing `shell_command.shairport_on` and
 `shell_command.shairport_off` and keep `input_boolean.shairport_2` in step, so
 the existing `Zolder: Shairport on-off` toggle keeps working.
@@ -84,6 +85,7 @@ triggers:
       - switch.x2d_on_off
       - switch.zolder_hoge_kant
       - switch.zolder_climate_react
+    to: null  # state changes only, not attribute updates
   - trigger: homeassistant
     event: start
 variables:
@@ -118,30 +120,38 @@ actions:
 ```yaml
 alias: "Aura panel: handle Zolder taps"
 mode: queued
+max: 10
 triggers:
-  - trigger: mqtt
-    topic: project_aura/panel/event/tile/+
-    payload: press
-variables:
-  tile: "{{ trigger.topic.split('/')[-1] | int(0) }}"
-  switches:
-    1: switch.ams_ht_on_off
-    2: switch.x2d_on_off
-    3: switch.zolder_hoge_kant
-    4: switch.zolder_climate_react
+  - { trigger: mqtt, topic: project_aura/panel/event/tile/1, payload: press, id: tile_1 }
+  - { trigger: mqtt, topic: project_aura/panel/event/tile/2, payload: press, id: tile_2 }
+  - { trigger: mqtt, topic: project_aura/panel/event/tile/3, payload: press, id: tile_3 }
+  - { trigger: mqtt, topic: project_aura/panel/event/tile/4, payload: press, id: tile_4 }
+  - { trigger: mqtt, topic: project_aura/panel/event/tile/5, payload: press, id: tile_5 }
+  - { trigger: mqtt, topic: project_aura/panel/event/tile/6, payload: press, id: tile_6 }
 actions:
   - choose:
-      - conditions: "{{ tile in switches }}"
+      - conditions: [{ condition: trigger, id: tile_1 }]
         sequence:
           - action: switch.toggle
-            target:
-              entity_id: "{{ switches[tile] }}"
-      - conditions: "{{ tile == 5 }}"
+            target: { entity_id: switch.ams_ht_on_off }
+      - conditions: [{ condition: trigger, id: tile_2 }]
+        sequence:
+          - action: switch.toggle
+            target: { entity_id: switch.x2d_on_off }
+      - conditions: [{ condition: trigger, id: tile_3 }]
+        sequence:
+          - action: switch.toggle
+            target: { entity_id: switch.zolder_hoge_kant }
+      - conditions: [{ condition: trigger, id: tile_4 }]
+        sequence:
+          - action: switch.toggle
+            target: { entity_id: switch.zolder_climate_react }
+      - conditions: [{ condition: trigger, id: tile_5 }]
         sequence:
           - action: shell_command.shairport_on
           - action: input_boolean.turn_on
             target: { entity_id: input_boolean.shairport_2 }
-      - conditions: "{{ tile == 6 }}"
+      - conditions: [{ condition: trigger, id: tile_6 }]
         sequence:
           - action: shell_command.shairport_off
           - action: input_boolean.turn_off
