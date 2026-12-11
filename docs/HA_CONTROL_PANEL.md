@@ -132,20 +132,60 @@ actions:
   - choose:
       - conditions: [{ condition: trigger, id: tile_1 }]
         sequence:
+          - alias: "Ignore a duplicate tap: switch unchanged for 2 s"
+            condition: state
+            entity_id: switch.ams_ht_on_off
+            state: ["on", "off"]
+            for: { seconds: 2 }
           - action: switch.toggle
             target: { entity_id: switch.ams_ht_on_off }
+          - alias: Wait for the new state so a queued duplicate sees it
+            wait_for_trigger:
+              - { trigger: state, entity_id: switch.ams_ht_on_off, to: null }
+            timeout: { seconds: 3 }
+            continue_on_timeout: true
       - conditions: [{ condition: trigger, id: tile_2 }]
         sequence:
+          - alias: "Ignore a duplicate tap: switch unchanged for 2 s"
+            condition: state
+            entity_id: switch.x2d_on_off
+            state: ["on", "off"]
+            for: { seconds: 2 }
           - action: switch.toggle
             target: { entity_id: switch.x2d_on_off }
+          - alias: Wait for the new state so a queued duplicate sees it
+            wait_for_trigger:
+              - { trigger: state, entity_id: switch.x2d_on_off, to: null }
+            timeout: { seconds: 3 }
+            continue_on_timeout: true
       - conditions: [{ condition: trigger, id: tile_3 }]
         sequence:
+          - alias: "Ignore a duplicate tap: switch unchanged for 2 s"
+            condition: state
+            entity_id: switch.zolder_hoge_kant
+            state: ["on", "off"]
+            for: { seconds: 2 }
           - action: switch.toggle
             target: { entity_id: switch.zolder_hoge_kant }
+          - alias: Wait for the new state so a queued duplicate sees it
+            wait_for_trigger:
+              - { trigger: state, entity_id: switch.zolder_hoge_kant, to: null }
+            timeout: { seconds: 3 }
+            continue_on_timeout: true
       - conditions: [{ condition: trigger, id: tile_4 }]
         sequence:
+          - alias: "Ignore a duplicate tap: switch unchanged for 2 s"
+            condition: state
+            entity_id: switch.zolder_climate_react
+            state: ["on", "off"]
+            for: { seconds: 2 }
           - action: switch.toggle
             target: { entity_id: switch.zolder_climate_react }
+          - alias: Wait for the new state so a queued duplicate sees it
+            wait_for_trigger:
+              - { trigger: state, entity_id: switch.zolder_climate_react, to: null }
+            timeout: { seconds: 3 }
+            continue_on_timeout: true
       - conditions: [{ condition: trigger, id: tile_5 }]
         sequence:
           - action: shell_command.shairport_on
@@ -157,6 +197,14 @@ actions:
           - action: input_boolean.turn_off
             target: { entity_id: input_boolean.shairport_2 }
 ```
+
+Taps are sent with QoS 1, so on a slow link the broker can deliver the same tap
+twice (seen on 2026-12-11: two presses of tile 3 arrived 1 ms apart). A toggle is
+not idempotent, so each switch tile ignores a tap when its switch changed in the
+last 2 seconds, and waits up to 3 s for the new state so that a queued duplicate
+is checked after the change. Real repeat taps are rarely that fast: after a tap the
+tile ignores further taps until Home Assistant sends new state, or for 4 s. The
+Display On/Off actions are idempotent and need no guard.
 
 To change the panel, edit the `tiles` list and the tap mapping; the device
 needs no update.
