@@ -350,6 +350,39 @@ bool invalidate_sen66_fields(SensorData &data) {
     return changed;
 }
 
+// Keep back the SEN6x readings that are not yet trustworthy after a START.
+// They become "no value" for every consumer, exactly as before the first
+// sample of a boot, regardless of whether the UI indicates warmup.
+bool hold_sen6x_startup_fields(SensorData &data, bool climate_settling, bool pm_starting) {
+    bool changed = false;
+
+    auto clear_float = [&](bool &valid, float &value) {
+        if (valid || value != 0.0f) {
+            valid = false;
+            value = 0.0f;
+            changed = true;
+        }
+    };
+
+    if (climate_settling) {
+        clear_float(data.temp_valid, data.temperature);
+        clear_float(data.hum_valid, data.humidity);
+    }
+    if (pm_starting) {
+        clear_float(data.pm05_valid, data.pm05);
+        clear_float(data.pm1_valid, data.pm1);
+        clear_float(data.pm25_valid, data.pm25);
+        clear_float(data.pm4_valid, data.pm4);
+        clear_float(data.pm10_valid, data.pm10);
+        if (data.pm_valid) {
+            data.pm_valid = false;
+            changed = true;
+        }
+    }
+
+    return changed;
+}
+
 enum class AlertBand : uint8_t {
     Unknown = 0xFF,
     Good = 0,
@@ -759,15 +792,29 @@ SensorManager::PollResult SensorManager::poll(SensorData &data,
     }
     SharedI2cLease shared_i2c(*this);
     if (!shared_i2c) {
+        if (!shared_i2c_available_.load(std::memory_order_acquire) &&
+            (data.climate_warmup || data.pm_warmup)) {
+            data.climate_warmup = false;
+            data.pm_warmup = false;
+            result.warmup_changed = true;
+        }
         return result;
+    }
+    if (sen6x_.sen66VocResetPending() &&
+        (data.voc_valid || data.nox_valid || data.voc_index != 0 || data.nox_index != 0)) {
+        data.voc_valid = false;
+        data.nox_valid = false;
+        data.voc_index = 0;
+        data.nox_index = 0;
+        result.data_changed = true;
     }
     const uint32_t probe_now = millis();
 
     const LateProbeKind late_probe_at_entry = late_probe_kind_;
     if (late_probe_kind_ != LateProbeKind::None) {
-        pollActiveLateProbe(probe_now, result);
+        pollActiveLateProbe(probe_now, co2_asc_enabled, result);
     } else {
-        startNextLateProbe(probe_now, co2_asc_enabled);
+        startNextLateProbe(probe_now);
     }
     if (sen6x_.isSen69c()) hcho_sensor_type_ = HCHO_SENSOR_SEN69C;
     const bool pressure_late_this_poll =
@@ -804,6 +851,11 @@ SensorManager::PollResult SensorManager::poll(SensorData &data,
     if (co2_warmup && data.co2_valid) {
         data.co2_valid = false;
         data.co2 = 0;
+        result.data_changed = true;
+    }
+    const bool climate_settling = sen6x_.isClimateSettleActive();
+    const bool pm_starting = sen6x_.isPmStartupActive();
+    if (hold_sen6x_startup_fields(data, climate_settling, pm_starting)) {
         result.data_changed = true;
     }
 
@@ -916,7 +968,7 @@ SensorManager::PollResult SensorManager::poll(SensorData &data,
 
     const uint32_t freshness_now = millis();
     const uint32_t sen66_last_ms = sen6x_.lastDataMs();
-    if ((sen6x_.isSen69c() && !sen6x_.isOk()) ||
+    if ((sen6x_.isSen69c() && !sen6x_.isOk()) || sen6x_.sen66NeedsControlRecovery() ||
         (sen66_last_ms != 0 &&
          freshness_now - sen66_last_ms > Config::SEN66_STALE_MS)) {
         if (invalidate_sen66_fields(data)) {
@@ -933,6 +985,23 @@ SensorManager::PollResult SensorManager::poll(SensorData &data,
 
     if (apply_sanity_filters(data, currentHchoMinPpb(), currentHchoMaxPpb())) {
         result.data_changed = true;
+    }
+    const bool waiting_for_temperature = data.climate_warmup && !data.temp_valid;
+    const bool climate_warmup = !sen6x_.hasClimateFault() &&
+        (climate_settling || (waiting_for_temperature && sen6x_.isWithinClimateWarmupGrace()));
+    if (data.climate_warmup != climate_warmup) {
+        data.climate_warmup = climate_warmup;
+        // Refresh the UI without recording another sample in daily extrema.
+        result.warmup_changed = true;
+    }
+    // The number concentration may arrive in a later poll than the masses.
+    const bool pm_ready = data.pm05_valid && data.pm1_valid && data.pm25_valid &&
+                          data.pm4_valid && data.pm10_valid;
+    const bool pm_warmup = !sen6x_.hasPmFault() &&
+        (pm_starting || (data.pm_warmup && !pm_ready && sen6x_.isWithinPmWarmupGrace()));
+    if (data.pm_warmup != pm_warmup) {
+        data.pm_warmup = pm_warmup;
+        result.warmup_changed = true;
     }
     log_soft_warnings(data, warmup_now);
 
@@ -1026,7 +1095,7 @@ bool SensorManager::detectHchoSensor() {
     return false;
 }
 
-void SensorManager::startNextLateProbe(uint32_t now_ms, bool co2_asc_enabled) {
+void SensorManager::startNextLateProbe(uint32_t now_ms) {
     const bool due[3] = {
         pressure_sensor_ == PRESSURE_NONE && pressure_probe_.shouldAttempt(now_ms),
         hcho_sensor_type_ == HCHO_SENSOR_NONE && !sen6x_.isSen69c() &&
@@ -1052,14 +1121,13 @@ void SensorManager::startNextLateProbe(uint32_t now_ms, bool co2_asc_enabled) {
                 : HchoLateStage::Sfa40;
             late_probe_kind_ = LateProbeKind::Hcho;
         } else {
-            late_sen66_asc_enabled_ = co2_asc_enabled;
             late_probe_kind_ = LateProbeKind::Sen66;
         }
         return;
     }
 }
 
-void SensorManager::pollActiveLateProbe(uint32_t now_ms, PollResult &result) {
+void SensorManager::pollActiveLateProbe(uint32_t now_ms, bool co2_asc_enabled, PollResult &result) {
     if (!late_driver_started_) {
         switch (late_probe_kind_) {
             case LateProbeKind::Pressure:
@@ -1079,7 +1147,7 @@ void SensorManager::pollActiveLateProbe(uint32_t now_ms, PollResult &result) {
                 }
                 break;
             case LateProbeKind::Sen66:
-                sen6x_.beginLateStart(late_sen66_asc_enabled_);
+                sen6x_.beginLateStart(co2_asc_enabled);
                 break;
             case LateProbeKind::None:
             default:
@@ -1176,6 +1244,7 @@ void SensorManager::pollActiveLateProbe(uint32_t now_ms, PollResult &result) {
     }
 
     if (late_probe_kind_ == LateProbeKind::Sen66) {
+        sen6x_.setLateStartAsc(co2_asc_enabled);
         start_result = sen6x_.pollLateStart(now_ms);
         if (start_result == CooperativeStart::Result::InProgress) {
             return;
@@ -1439,10 +1508,10 @@ bool SensorManager::calibrateFrc(uint16_t ref_ppm,
 void SensorManager::recoverMainAfterControlFailure(bool success) {
     // Only an explicit control operation rearms this finite attempt budget.
     // Poll failures alone must not create an endless reset/probe loop.
-    if (!success && sen6x_.isSen69c() && !sen6x_.isOk() && !sen6x_.isBusy() &&
-        sen66_probe_.succeeded()) {
+    if (!success && (sen6x_.isSen69c() || sen6x_.sen66NeedsControlRecovery()) &&
+        !sen6x_.isOk() && !sen6x_.isBusy() && sen66_probe_.succeeded()) {
         sen66_probe_.reset(millis() + 1000);
-        LOGW("Sensors", "SEN69C control failed; scheduling bounded reinitialization");
+        LOGW("Sensors", "%s control failed; scheduling bounded reinitialization", sen6x_.label());
     }
 }
 
@@ -1452,14 +1521,24 @@ bool SensorManager::resetVocState(StorageManager &storage,
         return false;
     }
     SharedI2cLease shared_i2c(*this, COMMAND_ACQUIRE_TIMEOUT_MS);
-    if (!shared_i2c || !sen6x_.isOk()) {
+    if (!shared_i2c) {
         return false;
     }
-    if (!sen6x_.deviceReset()) {
-        recoverMainAfterControlFailure(false);
+    if (sen6x_.isSen69c()) {
+        if (!sen6x_.isOk()) {
+            return false;
+        }
+        if (!sen6x_.deviceReset()) {
+            recoverMainAfterControlFailure(false);
+            return false;
+        }
+        sen6x_.clearVocState(storage);
+        sen66_probe_.reset(millis() + retry_delay_ms);
+        return true;
+    }
+    if (!sen6x_.requestSen66VocReset(storage)) {
         return false;
     }
-    sen6x_.clearVocState(storage);
-    sen66_probe_.reset(millis() + retry_delay_ms);
+    sen66_probe_.reset(millis());
     return true;
 }

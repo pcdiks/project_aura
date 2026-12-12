@@ -26,9 +26,22 @@ public:
     uint32_t pm05LastDataMs() const { return isSen69c() ? state().pm05_last_data_ms : lastDataMs(); }
     bool isSen69c() const { return selectedModel() == Model::Sen69c; }
     Model model() const { return selectedModel(); }
+    bool sen66NeedsControlRecovery() const {
+        return model() == Model::Sen66 && controlStartFailure() && !isOk();
+    }
+    bool requestSen66VocReset(StorageManager &storage) {
+        if (model() != Model::Sen66 || !isOk() || isBusy()) return false;
+        requestVocReset(storage);
+        return true;
+    }
+    bool sen66VocResetPending() const { return model() == Model::Sen66 && vocResetPending(); }
     const char *label() const { return isSen69c() ? "SEN69C" : "SEN66"; }
     const char *serial() const { return "test-serial"; }
     bool isCo2WarmupActive() const { return isSen69c() && co2Warmup(); }
+    bool isClimateSettleActive() const { return state().climate_settle; }
+    bool isWithinClimateWarmupGrace() const { return false; }
+    bool isPmStartupActive() const { return state().pm_startup; }
+    bool isWithinPmWarmupGrace() const { return false; }
     bool isHchoWarmupActive() const { return isSen69c() && state().poll_data.hcho_warmup; }
     bool hasHchoFault() const { return isSen69c() && !state().ok; }
     bool takeHcho(float &v) {

@@ -54,8 +54,8 @@ void start(Sen69c &sensor) {
     }
     TEST_ASSERT_TRUE(sensor.isOk());
 }
-void frame(uint16_t hcho=432,uint16_t co2=987,bool corrupt=false) {
-    const uint16_t values[] = {12,34,56,78,4567,5000,1230,40,hcho,co2};
+void frame(uint16_t hcho=432,uint16_t co2=987,bool corrupt=false,uint16_t humidity=4567) {
+    const uint16_t values[] = {12,34,56,78,humidity,5000,1230,40,hcho,co2};
     const uint16_t status[] = {0,0};
     const uint16_t number[] = {123,234,345,456,567};
     response(0x04B5,values,10,corrupt); response(0xD206,status,2);
@@ -290,6 +290,39 @@ void test_sen69c_continuous_samples_survive_millis_wrap() {
     }
 }
 
+void test_sen69c_start_hold_follows_each_start_and_ignores_millis_wrap() {
+    identity(); word(0x6711, 1);
+    setMillis((uint64_t{1} << 32) - 10000); // Both windows cross the 32-bit wrap.
+    RealSen6x sensor; sensor.begin();
+    TEST_ASSERT_FALSE_MESSAGE(sensor.isClimateSettleActive(), "no hold before the first START");
+    TEST_ASSERT_FALSE(sensor.isPmStartupActive());
+    sensor.beginLateStart(true);
+    for (unsigned i = 0; i < 300 && sensor.isBusy(); ++i) {
+        sensor.pollLateStart(millis()); advanceMillis(20);
+    }
+    TEST_ASSERT_TRUE(sensor.isOk()); TEST_ASSERT_TRUE(sensor.isSen69c());
+    const uint64_t started = static_cast<uint64_t>(sensor.sen69c_.start_ms_);
+    TEST_ASSERT_TRUE(sensor.isPmStartupActive()); TEST_ASSERT_TRUE(sensor.isClimateSettleActive());
+    setMillis(started + Config::SEN6X_PM_STARTUP_MS - 1);
+    TEST_ASSERT_TRUE(sensor.isPmStartupActive());
+    setMillis(started + Config::SEN6X_PM_STARTUP_MS);
+    TEST_ASSERT_FALSE(sensor.isPmStartupActive()); TEST_ASSERT_TRUE(sensor.isClimateSettleActive());
+    setMillis(started + Config::SEN6X_CLIMATE_SETTLE_MS - 1);
+    TEST_ASSERT_TRUE(sensor.isClimateSettleActive());
+    setMillis(started + Config::SEN6X_CLIMATE_SETTLE_MS);
+    TEST_ASSERT_FALSE(sensor.isClimateSettleActive());
+    setMillis(started + (uint64_t{1} << 32) + 1000);
+    TEST_ASSERT_FALSE_MESSAGE(sensor.isClimateSettleActive(),
+                              "a finished hold came back after the 32-bit clock wrapped");
+    TEST_ASSERT_FALSE(sensor.isPmStartupActive());
+
+    TEST_ASSERT_TRUE(sensor.sen69c_.stop());
+    TEST_ASSERT_FALSE_MESSAGE(sensor.isClimateSettleActive(), "a stopped sensor delivers nothing to hold");
+    TEST_ASSERT_TRUE(sensor.sen69c_.startMeasurement());
+    TEST_ASSERT_TRUE_MESSAGE(sensor.isClimateSettleActive(), "every START begins a new hold");
+    TEST_ASSERT_TRUE(sensor.isPmStartupActive());
+}
+
 void test_missing_measurements_do_not_show_warmup_forever() {
     Sen69c sensor; start(sensor); setMillis(sensor.start_ms_+63000);
     TEST_ASSERT_FALSE(sensor.isCo2WarmupActive()); TEST_ASSERT_FALSE(sensor.isHchoWarmupActive());
@@ -522,8 +555,178 @@ void test_failed_status_clear_keeps_fault_and_does_not_retry_every_poll() {
     TEST_ASSERT_EQUAL(1, I2cMock::sensorCommandCount(0x6B, 0xD210));
     TEST_ASSERT_FALSE(data.co2_valid);
 }
+namespace {
+
+enum class Control { Stop, Asc, Frc, VocReset };
+
+void assertControlsRespectPollTiming(Control control, const char *label) {
+    unsigned successful = 0;
+    unsigned bad_deadlines = 0;
+    unsigned unfinished = 0;
+    unsigned rejections = 0;
+    for (const auto pending : {Sen69c::PollPhase::Status, Sen69c::PollPhase::ClearedStatus,
+                              Sen69c::PollPhase::Ready, Sen69c::PollPhase::Values,
+                              Sen69c::PollPhase::Numbers}) {
+        I2cMock::reset();
+        setMillis(100);
+        I2cMock::setDevicePresent(0x6B, true);
+        I2cMock::enableSen6xBusyTiming();
+        I2cMock::trackSen6xAscWrites();
+        Sen69c sensor;
+        start(sensor);
+        frame();
+        word(0x6707, 0x8000);
+        if (pending == Sen69c::PollPhase::ClearedStatus) {
+            const uint16_t fault[] = {0, 1U << 12};
+            response(0xD206, fault, 2);
+        }
+
+        // Numbers exercises a deadline only one millisecond away across millis() wrap.
+        setMillis(pending == Sen69c::PollPhase::Numbers
+                      ? (uint64_t{1} << 32) - 70
+                      : sensor.start_ms_ + 181000);
+        SensorData data{};
+        for (unsigned step = 0; step < 5; ++step) {
+            bool changed = false;
+            sensor.poll(data, changed);
+            if (sensor.poll_phase_ == pending) break;
+            advanceMillis(20);
+        }
+        TEST_ASSERT_EQUAL(int(pending), int(sensor.poll_phase_));
+        const uint16_t pending_cmd = I2cMock::sen6xWrites().back().command;
+        const uint64_t deadline = MonotonicClock::millis64() + 20;
+        const auto first_control = I2cMock::sen6xWrites().size();
+        if (pending == Sen69c::PollPhase::Numbers) advanceMillis(19);
+
+        uint16_t correction = 0;
+        bool success = false;
+        switch (control) {
+            case Control::Stop: success = sensor.stop(); break;
+            case Control::Asc: success = sensor.setAscEnabled(false); break;
+            case Control::Frc: success = sensor.calibrateFRC(420, true, 1000, correction); break;
+            case Control::VocReset: success = sensor.deviceReset(); break;
+        }
+        successful += success;
+        unfinished += sensor.poll_phase_ != Sen69c::PollPhase::Idle;
+        const auto &writes = I2cMock::sen6xWrites();
+        TEST_ASSERT_TRUE(first_control < writes.size());
+        const uint16_t first_command = control == Control::Frc ? 0x6720 : 0x0104;
+        TEST_ASSERT_EQUAL_HEX16(first_command, writes[first_control].command);
+        bad_deadlines += writes[first_control].at_ms != deadline;
+        rejections += I2cMock::sen6xBusyRejections();
+        printf("SEN69C %s after %04X: busy rejections=%lu\n", label, pending_cmd,
+               static_cast<unsigned long>(I2cMock::sen6xBusyRejections()));
+    }
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(0, rejections, "control write hit the busy sensor");
+    TEST_ASSERT_EQUAL_UINT(5, successful);
+    TEST_ASSERT_EQUAL_UINT(0, bad_deadlines);
+    TEST_ASSERT_EQUAL_UINT(0, unfinished);
+}
+
+} // namespace
+
+void test_sen69c_stop_waits_for_every_pending_poll_command() {
+    assertControlsRespectPollTiming(Control::Stop, "Stop");
+}
+
+void test_sen69c_asc_waits_for_every_pending_poll_command() {
+    assertControlsRespectPollTiming(Control::Asc, "ASC");
+}
+
+void test_sen69c_frc_pressure_waits_for_every_pending_poll_command() {
+    assertControlsRespectPollTiming(Control::Frc, "FRC + pressure");
+}
+
+void test_sen69c_voc_reset_waits_for_every_pending_poll_command() {
+    assertControlsRespectPollTiming(Control::VocReset, "VOC reset");
+}
+
+void test_sen69c_busy_timing_at_start_and_during_one_minute_of_polling() {
+    I2cMock::enableSen6xBusyTiming();
+    Sen69c sensor;
+    start(sensor);
+    const auto start_rejections = I2cMock::sen6xBusyRejections();
+    frame();
+    SensorData data{};
+    unsigned samples = 0;
+    for (unsigned i = 0; i < 60; ++i) {
+        advanceMillis(1000);
+        pollFrame(sensor, data);
+        samples += data.pm05_valid;
+    }
+    const auto poll_rejections = I2cMock::sen6xBusyRejections() - start_rejections;
+    printf("SEN69C startup: %u, minute of polls: %u busy rejections\n",
+           unsigned(start_rejections), unsigned(poll_rejections));
+    TEST_ASSERT_EQUAL_UINT(0, start_rejections);
+    TEST_ASSERT_EQUAL_UINT(0, poll_rejections);
+    TEST_ASSERT_EQUAL_UINT(60, samples);
+    TEST_ASSERT_TRUE(data.co2_valid);
+}
+
+void test_sen69c_humidity_offset_preserves_validity_only_for_in_range_raw_values() {
+    Sen69c sensor;
+    start(sensor);
+    SensorData data{};
+    auto sample = [&](float offset, uint16_t humidity) {
+        sensor.setOffsets(0, offset);
+        frame(432, 987, false, humidity);
+        advanceMillis(1000);
+        pollFrame(sensor, data);
+    };
+    sample(10, 9500);
+    TEST_ASSERT_TRUE(data.hum_valid);
+    TEST_ASSERT_EQUAL_FLOAT(100, data.humidity);
+    sample(-10, 300);
+    TEST_ASSERT_TRUE(data.hum_valid);
+    TEST_ASSERT_EQUAL_FLOAT(0, data.humidity);
+    sample(10, 0x7FFF);
+    TEST_ASSERT_FALSE(data.hum_valid);
+    sample(-10, 10500);
+    TEST_ASSERT_FALSE(data.hum_valid);
+    sample(10, 0xFFFF);
+    TEST_ASSERT_FALSE(data.hum_valid);
+}
+
+void test_sen69c_starts_when_saved_voc_restore_is_rejected() {
+    identity();
+    word(0x6711, 1);
+    StorageManager storage;
+    Sen69c::VocRecord record;
+    strcpy(record.serial, "ABCD");
+    memset(record.state, 0x5A, sizeof(record.state));
+    TEST_ASSERT_TRUE(storage.saveBlobAtomic(StorageManager::kSen69cVocStatePath, &record, sizeof(record)));
+    I2cMock::setCommandFailure(0x6B, 0x6181, true);
+
+    RealSen6x sensor;
+    sensor.begin();
+    sensor.loadVocState(storage);
+    TEST_ASSERT_EQUAL(int(CooperativeStart::Result::Success), int(runProbe(sensor)));
+    TEST_ASSERT_TRUE(sensor.isOk());
+    TEST_ASSERT_EQUAL_UINT32(1, I2cMock::sensorCommandCount(0x6B, 0x6181));
+    const auto &writes = I2cMock::sen6xWrites();
+    for (size_t i = 0; i + 1 < writes.size(); ++i) {
+        if (writes[i].command == 0x6181) {
+            TEST_ASSERT_GREATER_OR_EQUAL_UINT64(20, writes[i + 1].at_ms - writes[i].at_ms);
+        }
+    }
+    frame();
+    advanceMillis(25000);
+    SensorData data{};
+    for (unsigned i = 0; i < 10; ++i) {
+        bool changed;
+        sensor.poll(data, changed);
+        advanceMillis(20);
+    }
+    TEST_ASSERT_TRUE(data.co2_valid);
+    TEST_ASSERT_TRUE(data.voc_valid);
+    Sen69c::VocRecord saved{};
+    TEST_ASSERT_TRUE(storage.loadBlob(StorageManager::kSen69cVocStatePath, &saved, sizeof(saved)));
+    TEST_ASSERT_EQUAL_MEMORY(&record, &saved, sizeof(record));
+}
+
 int main(int,char**) {
     UNITY_BEGIN();
+    RUN_TEST(test_sen69c_starts_when_saved_voc_restore_is_rejected);
     RUN_TEST(test_offsets_changed_during_start_apply_before_first_sample);
     RUN_TEST(test_sen66_offsets_changed_during_start_are_replayed);
     RUN_TEST(test_healthy_pm05_remains_valid_between_poll_stages);
@@ -554,6 +757,7 @@ int main(int,char**) {
     RUN_TEST(test_co2_signed_invalid_marker_does_not_become_32767ppm);
     RUN_TEST(test_co2_and_hcho_warmup_are_independent);
     RUN_TEST(test_sen69c_continuous_samples_survive_millis_wrap);
+    RUN_TEST(test_sen69c_start_hold_follows_each_start_and_ignores_millis_wrap);
     RUN_TEST(test_missing_measurements_do_not_show_warmup_forever);
     RUN_TEST(test_bad_measurement_crc_preserves_last_sample);
     RUN_TEST(test_co2_error_bit_12_does_not_invalidate_healthy_hcho);
@@ -561,5 +765,11 @@ int main(int,char**) {
     RUN_TEST(test_voc_identity_mismatch_is_not_restored);
     RUN_TEST(test_factory_reset_discards_sen69c_voc_state_and_atomic_files);
     RUN_TEST(test_safe_factory_reset_does_not_recover_sen69c_voc_backup);
+    RUN_TEST(test_sen69c_stop_waits_for_every_pending_poll_command);
+    RUN_TEST(test_sen69c_asc_waits_for_every_pending_poll_command);
+    RUN_TEST(test_sen69c_frc_pressure_waits_for_every_pending_poll_command);
+    RUN_TEST(test_sen69c_voc_reset_waits_for_every_pending_poll_command);
+    RUN_TEST(test_sen69c_busy_timing_at_start_and_during_one_minute_of_polling);
+    RUN_TEST(test_sen69c_humidity_offset_preserves_validity_only_for_in_range_raw_values);
     return UNITY_END();
 }

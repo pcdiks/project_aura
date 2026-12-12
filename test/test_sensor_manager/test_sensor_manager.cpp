@@ -2,6 +2,7 @@
 #include <cstring>
 
 #include "ArduinoMock.h"
+#include "I2cMock.h"
 #include "TimeMock.h"
 #include "config/AppConfig.h"
 #include "core/BootState.h"
@@ -18,6 +19,13 @@
 #include "drivers/Sen66.h"
 #include "drivers/Sfa30.h"
 #include "drivers/Sfa40.h"
+
+// The manager suite uses stub drivers. Compile the real SFA30 with a distinct
+// name so this suite can feed its hardware-mocked samples through SensorManager.
+#define Sfa30 RealSfa30
+#include "../../src/drivers/Sfa30.cpp"
+#undef Sfa30
+#include "../../src/core/I2CHelper.cpp"
 
 static void resetDriverStates() {
     Bmp3xx::state() = Bmp3xxTestState();
@@ -272,6 +280,141 @@ void test_sensor_manager_fresh_samples_are_not_invalidated_when_poll_crosses_mil
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 8.0f, data.hcho);
 }
 
+static void fillSen6xSample(SensorData &sample) {
+    sample.temp_valid = true;
+    sample.temperature = 25.1f; // About 3 C high right after a warm START.
+    sample.hum_valid = true;
+    sample.humidity = 54.0f;
+    sample.co2_valid = true;
+    sample.co2 = 650;
+    sample.voc_valid = true;
+    sample.voc_index = 80;
+    sample.nox_valid = true;
+    sample.nox_index = 12;
+    sample.pm05_valid = true;
+    sample.pm05 = 123.0f;
+    sample.pm1_valid = true;
+    sample.pm1 = 4.0f;
+    sample.pm25_valid = true;
+    sample.pm25 = 5.0f;
+    sample.pm4_valid = true;
+    sample.pm4 = 6.0f;
+    sample.pm10_valid = true;
+    sample.pm10 = 7.0f;
+    sample.pm_valid = true;
+}
+
+void test_sensor_manager_holds_climate_and_particles_after_sen6x_start() {
+    StorageManager storage;
+    storage.begin();
+    PressureHistory history;
+    SensorManager manager;
+    SensorData data;
+    manager.begin(storage, 0.0f, 0.0f);
+
+    auto &sen = Sen66::state();
+    sen.provide_data = true;
+    sen.poll_changed = true;
+    sen.update_last_data_on_poll = true;
+    fillSen6xSample(sen.poll_data);
+
+    // Both holds active: only the gas channels of the sample get through.
+    sen.climate_settle = true;
+    sen.pm_startup = true;
+    setMillis(Config::SEN66_POLL_MS);
+    SensorManager::PollResult result = manager.poll(data, storage, history, true);
+    TEST_ASSERT_TRUE(result.data_changed);
+    TEST_ASSERT_FALSE(data.temp_valid);
+    TEST_ASSERT_FALSE(data.hum_valid);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, data.temperature);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, data.humidity);
+    TEST_ASSERT_FALSE(data.pm_valid);
+    TEST_ASSERT_FALSE(data.pm05_valid);
+    TEST_ASSERT_FALSE(data.pm1_valid);
+    TEST_ASSERT_FALSE(data.pm25_valid);
+    TEST_ASSERT_FALSE(data.pm4_valid);
+    TEST_ASSERT_FALSE(data.pm10_valid);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, data.pm25);
+    TEST_ASSERT_TRUE(data.co2_valid);
+    TEST_ASSERT_EQUAL(650, data.co2);
+    TEST_ASSERT_TRUE(data.voc_valid);
+    TEST_ASSERT_TRUE(data.nox_valid);
+    // History consumers must see the same held state, not the raw sample.
+    TEST_ASSERT_FALSE(result.history_data.temp_valid);
+    TEST_ASSERT_FALSE(result.history_data.hum_valid);
+    TEST_ASSERT_FALSE(result.history_data.pm25_valid);
+    TEST_ASSERT_TRUE(result.history_data.co2_valid);
+
+    // Particle start-up over, climate still settling.
+    sen.pm_startup = false;
+    advanceMillis(Config::SEN66_POLL_MS);
+    result = manager.poll(data, storage, history, true);
+    TEST_ASSERT_TRUE(data.pm_valid);
+    TEST_ASSERT_TRUE(data.pm05_valid);
+    TEST_ASSERT_TRUE(data.pm25_valid);
+    TEST_ASSERT_EQUAL_FLOAT(5.0f, data.pm25);
+    TEST_ASSERT_FALSE(data.temp_valid);
+    TEST_ASSERT_FALSE(data.hum_valid);
+    TEST_ASSERT_FALSE(result.history_data.temp_valid);
+    TEST_ASSERT_TRUE(result.history_data.pm25_valid);
+
+    // Settled: the next sample is published unchanged.
+    sen.climate_settle = false;
+    sen.poll_data.temperature = 22.2f;
+    sen.poll_data.humidity = 64.0f;
+    advanceMillis(Config::SEN66_POLL_MS);
+    result = manager.poll(data, storage, history, true);
+    TEST_ASSERT_TRUE(result.data_changed);
+    TEST_ASSERT_TRUE(data.temp_valid);
+    TEST_ASSERT_TRUE(data.hum_valid);
+    TEST_ASSERT_EQUAL_FLOAT(22.2f, data.temperature);
+    TEST_ASSERT_EQUAL_FLOAT(64.0f, data.humidity);
+    TEST_ASSERT_TRUE(result.history_data.temp_valid);
+    TEST_ASSERT_EQUAL_FLOAT(22.2f, result.history_data.temperature);
+}
+
+void test_sensor_manager_sen6x_restart_hold_removes_previous_climate_values() {
+    StorageManager storage;
+    storage.begin();
+    PressureHistory history;
+    SensorManager manager;
+    SensorData data;
+    manager.begin(storage, 0.0f, 0.0f);
+
+    auto &sen = Sen66::state();
+    sen.provide_data = true;
+    sen.poll_changed = true;
+    sen.update_last_data_on_poll = true;
+    fillSen6xSample(sen.poll_data);
+    sen.poll_data.temperature = 22.2f;
+    sen.poll_data.humidity = 64.0f;
+
+    setMillis(Config::SEN66_POLL_MS);
+    manager.poll(data, storage, history, true);
+    TEST_ASSERT_TRUE(data.temp_valid);
+    TEST_ASSERT_TRUE(data.pm_valid);
+
+    // A runtime restart (ASC change, CO2 calibration, VOC reset) re-arms the
+    // hold; the settled values from before the restart must not stay on show
+    // next to a sensor that is reporting shifted ones.
+    sen.climate_settle = true;
+    sen.pm_startup = true;
+    sen.provide_data = false; // No new sample has arrived yet.
+    sen.poll_changed = false;
+    advanceMillis(20);
+    const SensorManager::PollResult result = manager.poll(data, storage, history, true);
+    TEST_ASSERT_TRUE(result.data_changed);
+    TEST_ASSERT_FALSE(data.temp_valid);
+    TEST_ASSERT_FALSE(data.hum_valid);
+    TEST_ASSERT_FALSE(data.pm_valid);
+    TEST_ASSERT_TRUE(data.co2_valid);
+
+    // Nothing left to clear: an idle pass must not report a change.
+    advanceMillis(20);
+    const SensorManager::PollResult idle = manager.poll(data, storage, history, true);
+    TEST_ASSERT_FALSE(idle.data_changed);
+}
+
 void test_sensor_manager_before_begin_suppresses_poll_and_public_operations() {
     StorageManager storage;
     storage.begin();
@@ -426,6 +569,7 @@ void test_sensor_manager_command_lease_timeout_is_bounded_across_rollover() {
 }
 
 void test_sensor_manager_voc_reset_is_one_exclusive_operation() {
+    Sen6x::selectedModel() = Sen6x::Model::Sen69c;
     StorageManager storage;
     storage.begin();
     SensorManager manager;
@@ -807,6 +951,63 @@ void test_sensor_manager_warm_restart_prefers_confirmed_sfa30_before_sfa40() {
     TEST_ASSERT_FALSE(sfa40.start_called);
     TEST_ASSERT_TRUE(manager.isSfaPresent());
     TEST_ASSERT_TRUE(manager.isSfaOk());
+}
+
+void test_sensor_manager_sfa30_software_restart_reports_warmup_then_valid_hcho() {
+    boot_reset_reason = ESP_RST_SW;
+    boot_board_cold_start = false;
+    boot_peripherals_cold_start = false;
+    boot_peripherals_may_have_lost_power = false;
+    I2cMock::reset();
+    I2cMock::setDevicePresent(Config::SFA3X_ADDR, true);
+
+    uint8_t marking[48] = {'S', 'F'};
+    for (size_t offset = 0; offset < sizeof(marking); offset += 3) {
+        marking[offset + 2] = I2C::crc8(&marking[offset], 2);
+    }
+    I2cMock::setCommandRead(Config::SFA3X_ADDR, Config::SFA30_CMD_GET_DEVICE_MARKING,
+                            marking, sizeof(marking));
+
+    setMillis(12000);
+    RealSfa30 driver;
+    TEST_ASSERT_TRUE(driver.begin());
+    driver.start();
+    TEST_ASSERT_TRUE(driver.isOk());
+
+    StorageManager storage;
+    storage.begin();
+    PressureHistory history;
+    SensorManager manager;
+    auto &sfa30 = Sfa30::state();
+    sfa30.probe_ok = driver.isPresent();
+    sfa30.status = static_cast<Sfa30::Status>(driver.status());
+    manager.begin(storage, 0.0f, 0.0f);
+    TEST_ASSERT_EQUAL(SensorManager::HCHO_SENSOR_SFA30, manager.hchoSensorType());
+
+    SensorData data{};
+    const auto pollHcho = [&](uint8_t raw_hcho) {
+        uint8_t frame[9] = {0, raw_hcho};
+        for (size_t offset = 0; offset < sizeof(frame); offset += 3) {
+            frame[offset + 2] = I2C::crc8(&frame[offset], 2);
+        }
+        I2cMock::setCommandRead(Config::SFA3X_ADDR, Config::SFA3X_CMD_READ_VALUES,
+                                frame, sizeof(frame));
+        driver.poll();
+        sfa30.warmup_active = driver.isWarmupActive();
+        sfa30.has_new_data = driver.takeNewData(sfa30.hcho_ppb);
+        manager.poll(data, storage, history, true);
+    };
+
+    pollHcho(0);
+    TEST_ASSERT_TRUE(data.hcho_sensor_present);
+    TEST_ASSERT_FALSE_MESSAGE(data.hcho_valid, "Manager published the startup zero");
+    TEST_ASSERT_TRUE(data.hcho_warmup);
+
+    advanceMillis(Config::SFA3X_POLL_MS);
+    pollHcho(89);
+    TEST_ASSERT_TRUE(data.hcho_valid);
+    TEST_ASSERT_FALSE(data.hcho_warmup);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 17.8f, data.hcho);
 }
 
 void test_sensor_manager_restart_stops_only_active_sfa30_after_bus_drain() {
@@ -1627,6 +1828,34 @@ void test_sensor_manager_leaves_optional_absence_summary_to_drivers() {
     }
 }
 
+void test_sensor_manager_schedules_recovery_after_sen66_control_failure() {
+    StorageManager storage;
+    storage.begin();
+    PressureHistory history;
+    SensorManager manager;
+    SensorData data{};
+    Sen66::state().ok = false;
+    manager.begin(storage, 0, 0);
+    setMillis(Config::SEN66_STARTUP_GRACE_MS + 1000);
+    for (unsigned i = 0; i < 100 && !manager.isOk(); ++i) {
+        manager.poll(data, storage, history, true);
+        advanceMillis(20);
+    }
+    TEST_ASSERT_TRUE(manager.isOk());
+
+    Sen6x::controlStartFailure() = true;
+    TEST_ASSERT_FALSE(manager.setAscEnabled(false));
+    TEST_ASSERT_FALSE(manager.isOk());
+    Sen6x::controlStartFailure() = false;
+    for (unsigned i = 0; i < 100 && !manager.isOk(); ++i) {
+        manager.poll(data, storage, history, true);
+        advanceMillis(20);
+    }
+    TEST_ASSERT_TRUE_MESSAGE(manager.isOk(), "SEN66 recovered from failed control operation");
+    TEST_ASSERT_EQUAL_UINT(2, Sen66::state().late_start_begin_count);
+    TEST_ASSERT_TRUE(Sen66::state().asc_enabled);
+}
+
 int main(int, char **) {
     UNITY_BEGIN();
     RUN_TEST(test_sensor_manager_leaves_optional_absence_summary_to_drivers);
@@ -1645,6 +1874,8 @@ int main(int, char **) {
     RUN_TEST(test_sensor_manager_warmup_change);
     RUN_TEST(test_sensor_manager_stale_preserves_other_sensor_data);
     RUN_TEST(test_sensor_manager_fresh_samples_are_not_invalidated_when_poll_crosses_millis_tick);
+    RUN_TEST(test_sensor_manager_holds_climate_and_particles_after_sen6x_start);
+    RUN_TEST(test_sensor_manager_sen6x_restart_hold_removes_previous_climate_values);
     RUN_TEST(test_sensor_manager_before_begin_suppresses_poll_and_public_operations);
     RUN_TEST(test_sensor_manager_shared_i2c_gate_blocks_runtime_driver_paths);
     RUN_TEST(test_sensor_manager_begin_is_only_path_that_reopens_shared_i2c_gate);
@@ -1666,6 +1897,7 @@ int main(int, char **) {
     RUN_TEST(test_sensor_manager_sfa_absent_is_not_fault);
     RUN_TEST(test_sensor_manager_falls_back_to_sfa30_when_sfa40_probe_is_rejected);
     RUN_TEST(test_sensor_manager_warm_restart_prefers_confirmed_sfa30_before_sfa40);
+    RUN_TEST(test_sensor_manager_sfa30_software_restart_reports_warmup_then_valid_hcho);
     RUN_TEST(test_sensor_manager_restart_stops_only_active_sfa30_after_bus_drain);
     RUN_TEST(test_sensor_manager_restart_propagates_active_sfa40_stop_failure);
     RUN_TEST(test_sensor_manager_warm_restart_tries_sfa40_when_sfa30_probe_does_not_confirm);
@@ -1690,5 +1922,6 @@ int main(int, char **) {
     RUN_TEST(test_sensor_manager_hcho_probe_stops_after_five_attempts);
     RUN_TEST(test_sensor_manager_sen66_uses_grace_then_bounded_startup_schedule);
     RUN_TEST(test_sensor_manager_late_probes_are_serialized_round_robin);
+    RUN_TEST(test_sensor_manager_schedules_recovery_after_sen66_control_failure);
     return UNITY_END();
 }

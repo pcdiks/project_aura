@@ -93,6 +93,9 @@
     // cold power-on; 10 and 6 MHz showed cyclic colour floods on the ST7262
     // (docs/HTTP_AP_PHONE_PCLK_20261102.md), so do not go below 12 MHz.
     // The 7" profile keeps its established 16 MHz timing.
+    // Upstream 1.2.2 keeps 16 MHz and instead lowers the 4.3" PCLK pad drive
+    // in BoardInit (PclkDrivePolicy). This fork keeps 12 MHz and applies that
+    // lower drive as well.
     #ifndef AURA_HARDWARE_PROFILE_7
     #define AURA_HARDWARE_PROFILE_7 0
     #endif

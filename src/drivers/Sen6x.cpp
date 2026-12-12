@@ -34,12 +34,23 @@ void Sen6x::loadVocState(StorageManager &storage) {
     storage_ = &storage;
     sen66_.loadVocState(storage); // Preserve the installed SEN66 storage format.
 }
+bool Sen6x::requestSen66VocReset(StorageManager &storage) {
+    if (!isOk() || isBusy() || model_ != Model::Sen66) return false;
+    sen66_.requestVocReset(storage);
+    return true;
+}
 void Sen6x::beginLateStart(bool asc) {
     asc_ = asc;
+    due_ms_ = millis();
+    if (sen66NeedsControlRecovery() || sen66VocResetPending()) {
+        // The selected sensor is known. Resynchronize its measurement state
+        // with STOP before issuing any configuration commands.
+        startDriver();
+        return;
+    }
     identity_valid_ = false;
     memset(serial_, 0, sizeof(serial_));
     phase_ = Phase::TypeCommand;
-    due_ms_ = millis();
 }
 CooperativeStart::Result Sen6x::identityFailed(const char *message) {
     phase_ = Phase::Idle;
@@ -132,6 +143,8 @@ CooperativeStart::Result Sen6x::pollLateStart(uint32_t now) {
         startDriver();
         break;
     case Phase::Driver: {
+        if (isSen69c()) sen69c_.setLateStartAsc(asc_);
+        else sen66_.setLateStartAsc(asc_);
         const auto result = isSen69c() ? sen69c_.pollLateStart(now) : sen66_.pollLateStart(now);
         if (result != CooperativeStart::Result::InProgress) phase_ = Phase::Idle;
         // UI settings may change while the selected driver is starting.
@@ -154,6 +167,7 @@ bool Sen6x::start(bool asc) {
 bool Sen6x::isOk() const { return identity_valid_ && (isSen69c() ? sen69c_.isOk() : model_ == Model::Sen66 && sen66_.isOk()); }
 bool Sen6x::isBusy() const { return phase_ != Phase::Idle || (isSen69c() ? sen69c_.isBusy() : model_ == Model::Sen66 && sen66_.isBusy()); }
 bool Sen6x::isWarmupActive() const { return identity_valid_ && (isSen69c() ? sen69c_.isWarmupActive() : model_ == Model::Sen66 && sen66_.isWarmupActive()); }
+bool Sen6x::startedWithin(uint32_t window_ms) const { return identity_valid_ && (isSen69c() ? sen69c_.startedWithin(window_ms) : model_ == Model::Sen66 && sen66_.startedWithin(window_ms)); }
 int Sen6x::acquiredCo2() const { return isSen69c() ? sen69c_.acquiredCo2() : model_ == Model::Sen66 ? sen66_.acquiredCo2() : 0; }
 uint32_t Sen6x::pm05LastDataMs() const { return isSen69c() ? sen69c_.pm05LastDataMs() : model_ == Model::Sen66 ? sen66_.lastDataMs() : 0; }
 uint32_t Sen6x::lastDataMs() const { return isSen69c() ? sen69c_.lastDataMs() : model_ == Model::Sen66 ? sen66_.lastDataMs() : 0; }
