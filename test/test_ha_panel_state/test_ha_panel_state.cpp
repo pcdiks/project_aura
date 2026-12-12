@@ -281,6 +281,21 @@ void test_no_timeout_while_link_down() {
     TEST_ASSERT_FALSE(state.takeSyncRequest());
 }
 
+// MqttManager reports the link before it sends a session's first sync, and
+// again on every later pass. Those repeats must keep the session's sync state:
+// clearing it stopped the periodic sync until the panel was opened.
+void test_first_sync_survives_repeated_link_up() {
+    HaPanelState state;
+    state.setLinkUp(true);
+    state.noteSyncSent(1000);
+    state.setLinkUp(true);
+    apply(state, "/panel/set/title", "Zolder");
+    state.setLinkUp(true);
+    TEST_ASSERT_TRUE(responsive(state));
+    state.tick(1000 + HaPanelState::kSyncIntervalMs);
+    TEST_ASSERT_TRUE(state.takeSyncRequest());
+}
+
 void test_link_change_bumps_revision() {
     HaPanelState state;
     const uint32_t start = state.revision();
@@ -327,5 +342,6 @@ int main(int, char **) {
     RUN_TEST(test_periodic_sync_after_interval);
     RUN_TEST(test_tick_wraps_millis);
     RUN_TEST(test_no_timeout_while_link_down);
+    RUN_TEST(test_first_sync_survives_repeated_link_up);
     return UNITY_END();
 }
