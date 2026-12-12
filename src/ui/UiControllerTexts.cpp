@@ -39,10 +39,20 @@ void UiController::update_settings_texts() {
     sync_back_button_label(objects.label_btn_about_back, false);
     sync_back_button_label(objects.label_btn_web_page_back, false);
     if (objects.container_about_text) {
+        // A release number such as 1.2.1 stays the same across builds, so add
+        // the build id to tell them apart. Other versions already carry it.
+        char version_text[64];
+        if (AppVersion::isStableRelease()) {
+            snprintf(version_text, sizeof(version_text), "%s (%s)",
+                     AppVersion::displayVersion(), AppVersion::buildId());
+        } else {
+            snprintf(version_text, sizeof(version_text), "%s",
+                     AppVersion::displayVersion());
+        }
         char about_text[256];
         snprintf(about_text, sizeof(about_text),
                  UiText::LabelAboutTextFormat(),
-                 AppVersion::displayVersion());
+                 version_text);
         safe_label_set_text(objects.container_about_text, about_text);
     }
     update_web_page_panel();
