@@ -1946,6 +1946,12 @@ void MqttManager::publishHaPanelOutbox() {
     if (!ha_panel_) {
         return;
     }
+    // poll() hands the panel the link state of the previous pass. Bring it up
+    // to date before the first message of a new session: otherwise the next
+    // pass reports the link as newly up and clears the sync that was just
+    // sent, which stops the periodic sync and the no-answer timeout until the
+    // panel is opened.
+    ha_panel_->setLinkUp(true);
     char topic[kTopicBufferSize];
     if (ha_panel_->takeSyncRequest()) {
         snprintf(topic, sizeof(topic), "%s/panel/sync", mqtt_base_topic_.c_str());
