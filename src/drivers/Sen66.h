@@ -19,8 +19,10 @@ public:
     void loadVocState(StorageManager &storage);
     void saveVocState(StorageManager &storage);
     void clearVocState(StorageManager &storage);
+    void requestVocReset(StorageManager &storage);
     bool start(bool asc_enabled);
     void beginLateStart(bool asc_enabled);
+    void setLateStartAsc(bool enabled);
     CooperativeStart::Result pollLateStart(uint32_t now_ms);
     bool isLateStartActive() const { return late_start_phase_ != LateStartPhase::Idle; }
     bool stop();
@@ -34,7 +36,13 @@ public:
     bool isOk() const { return ok_; }
     bool isBusy() const { return busy_; }
     bool isMeasuring() const { return measuring_; }
+    bool needsControlRecovery() const { return control_recovery_pending_; }
+    bool vocResetPending() const { return voc_reset_pending_; }
     bool isWarmupActive() const;
+    // True while the latest START command is younger than window_ms.
+    bool startedWithin(uint32_t window_ms) const;
+    bool hasClimateFault() const;
+    bool hasPmFault() const;
     int acquiredCo2() const { return acquired_co2_; }
     uint32_t lastDataMs() const { return last_data_ms_; }
 
@@ -52,12 +60,9 @@ private:
         VocWrite,
         VocWait,
         AscReadWrite,
-        AscReadWait,
         AscReadResponse,
         AscApplyWrite,
-        AscApplySettle,
         AscVerifyWrite,
-        AscVerifyWait,
         AscVerifyResponse,
         AscRetryWait,
         AscFinalDelay,
@@ -69,6 +74,7 @@ private:
     };
 
     CooperativeStart::Result finishLateStart(bool success, uint32_t now_ms);
+    CooperativeStart::Result finishLateAscFailure(uint32_t now_ms);
     bool readLateWord(uint16_t &value);
     bool writeCmdWithWord(uint16_t cmd, uint16_t word);
     bool writeCmdWithWords(uint16_t cmd, const uint16_t *words, size_t count);
@@ -80,7 +86,10 @@ private:
     bool readStatus(uint32_t &status);
     bool setTemperatureOffsetParams(float offset_c, float slope, uint16_t time_constant_s, uint16_t slot);
     bool applyTempOffsetParams();
+    void markControlFailure();
+    bool restartAfterControl();
     bool startMeasurement();
+    void recordMeasurementStart();
     bool forceIdle();
     void resetCo2Smoother();
     bool setAscRaw(bool enabled);
@@ -95,11 +104,13 @@ private:
     bool ok_ = false;
     bool busy_ = false;
     bool measuring_ = false;
-    uint32_t last_poll_ms_ = 0;
+    int64_t next_poll_ms_ = 0;
     uint32_t last_status_ms_ = 0;
     uint8_t fail_count_ = 0;
+    bool measurement_transport_fault_ = false;
     uint32_t status_last_ = 0;
     int64_t measure_start_ms_ = -1;
+    int64_t last_measurement_start_ms_ = -1;
     uint32_t last_pressure_ms_ = 0;
     uint16_t last_pressure_hpa_ = 0;
     uint8_t pressure_fail_count_ = 0;
@@ -109,6 +120,7 @@ private:
 
     uint8_t voc_state_[Config::SEN66_VOC_STATE_LEN] = {};
     bool voc_state_valid_ = false;
+    bool voc_reset_pending_ = false;
     uint32_t last_voc_state_save_ms_ = 0;
 
     bool co2_invalid_logged_ = false;
@@ -119,9 +131,13 @@ private:
     int co2_idx_ = 0;
     bool asc_default_known_ = false;
     bool measurement_state_unknown_ = false;
+    bool control_recovery_pending_ = false;
     LateStartPhase late_start_phase_ = LateStartPhase::Idle;
     uint32_t late_start_due_ms_ = 0;
     bool late_start_asc_enabled_ = true;
+    bool late_start_asc_target_ = true;
+    bool late_start_asc_changed_ = false;
+    bool late_start_asc_reconfigure_ = false;
     uint8_t late_start_stop_attempt_ = 0;
     uint8_t late_start_asc_write_attempt_ = 0;
     uint8_t late_start_asc_verify_attempt_ = 0;

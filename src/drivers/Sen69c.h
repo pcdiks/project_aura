@@ -17,6 +17,7 @@ public:
     void saveVocState(StorageManager &storage);
     void clearVocState(StorageManager &storage);
     void beginLateStart(bool asc);
+    void setLateStartAsc(bool asc) { asc_ = asc; }
     CooperativeStart::Result pollLateStart(uint32_t now);
     bool start(bool asc);
     bool stop();
@@ -29,6 +30,10 @@ public:
     bool isBusy() const { return start_phase_ != StartPhase::Idle; }
     bool isWarmupActive() const;
     bool isCo2WarmupActive() const;
+    // True while the latest START command is younger than window_ms.
+    bool startedWithin(uint32_t window_ms) const;
+    bool hasClimateFault() const;
+    bool hasPmFault() const;
     bool isHchoWarmupActive() const;
     bool hasHchoFault() const;
     int acquiredCo2() const { return acquired_co2_; }
@@ -51,6 +56,7 @@ private:
     };
     bool readWords(uint16_t command, uint16_t *words, size_t count, uint32_t delay_ms = 20);
     bool applyTemperature();
+    void discardPendingPoll();
     bool startMeasurement();
     bool applyAsc(bool enabled);
     bool conditioning() const;
@@ -62,6 +68,8 @@ private:
     bool measuring_ = false;
     bool state_unknown_ = false;
     bool asc_ = true;
+    bool start_asc_target_ = true;
+    bool start_asc_reconfigure_ = false;
     bool voc_valid_ = false;
     bool temperature_applied_ = false;
     bool temperature_dirty_ = false;

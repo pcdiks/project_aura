@@ -6,6 +6,7 @@
 #include "core/BootState.h"
 #include "core/Logger.h"
 #include "modules/StorageManager.h"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -94,6 +95,7 @@ bool Sen69c::conditioning() const {
 }
 void Sen69c::beginLateStart(bool asc) {
     asc_ = asc;
+    start_asc_reconfigure_ = false;
     ok_ = false;
     poll_phase_ = PollPhase::Idle;
     co2_ready_ = false;
@@ -129,7 +131,8 @@ CooperativeStart::Result Sen69c::pollLateStart(uint32_t now) {
     case StartPhase::Stop:
         if (!command(Stop)) return finishStart(false);
         measuring_ = false; state_unknown_ = false;
-        due_ms_ = millis() + 1400; start_phase_ = StartPhase::Reset;
+        due_ms_ = millis() + 1400;
+        start_phase_ = start_asc_reconfigure_ ? StartPhase::AscRead : StartPhase::Reset;
         break;
     case StartPhase::Reset:
         if (!command(Reset)) return finishStart(false);
@@ -145,7 +148,7 @@ CooperativeStart::Result Sen69c::pollLateStart(uint32_t now) {
     case StartPhase::Voc:
         if (voc_valid_) {
             for (size_t i=0; i<4; ++i) words[i] = (uint16_t(voc_.state[2*i])<<8) | voc_.state[2*i+1];
-            if (!write(Voc, words, 4)) return finishStart(false);
+            if (!write(Voc, words, 4)) LOGW("SEN69C", "VOC state restore failed");
         }
         due_ms_ = millis() + CommandMs; start_phase_ = StartPhase::AscRead;
         break;
@@ -155,10 +158,12 @@ CooperativeStart::Result Sen69c::pollLateStart(uint32_t now) {
         break;
     case StartPhase::AscReceive:
         if (!receive(words, 1) || words[0] > 1) return finishStart(false);
-        start_phase_ = (words[0] == uint16_t(asc_)) ? StartPhase::Start : StartPhase::AscWrite;
+        start_asc_target_ = asc_;
+        start_phase_ = words[0] == uint16_t(start_asc_target_) ? StartPhase::Start : StartPhase::AscWrite;
         break;
     case StartPhase::AscWrite:
-        words[0] = asc_;
+        start_asc_target_ = asc_;
+        words[0] = start_asc_target_;
         if (!write(Asc, words, 1)) return finishStart(false);
         due_ms_ = millis() + 120; start_phase_ = StartPhase::AscVerify;
         break;
@@ -167,10 +172,19 @@ CooperativeStart::Result Sen69c::pollLateStart(uint32_t now) {
         due_ms_ = millis() + CommandMs; start_phase_ = StartPhase::AscVerifyReceive;
         break;
     case StartPhase::AscVerifyReceive:
-        if (!receive(words, 1) || words[0] != uint16_t(asc_)) return finishStart(false);
+        if (!receive(words, 1) || words[0] > 1) return finishStart(false);
+        if (start_asc_target_ != asc_) {
+            start_phase_ = StartPhase::AscWrite;
+            break;
+        }
+        if (words[0] != uint16_t(start_asc_target_)) return finishStart(false);
         start_phase_ = StartPhase::Start;
         break;
     case StartPhase::Start:
+        if (start_asc_target_ != asc_) {
+            start_phase_ = StartPhase::AscRead;
+            break;
+        }
         state_unknown_ = true; // Even a failed write may have reached the sensor.
         if (!command(Start)) return finishStart(false);
         start_ms_ = MonotonicClock::millis64();
@@ -179,6 +193,14 @@ CooperativeStart::Result Sen69c::pollLateStart(uint32_t now) {
         due_ms_ = millis() + 50; start_phase_ = StartPhase::Started;
         break;
     case StartPhase::Started:
+        if (start_asc_target_ != asc_) {
+            if (start_asc_reconfigure_) return finishStart(false);
+            start_asc_reconfigure_ = true;
+            // The sensor must finish CO2 conditioning before accepting STOP.
+            due_ms_ = static_cast<uint32_t>(start_ms_ + Co2ConditioningMs);
+            start_phase_ = StartPhase::Stop;
+            break;
+        }
         measuring_ = true; state_unknown_ = false; failures_ = 0;
         return finishStart(true);
     default: return finishStart(false);
@@ -191,10 +213,18 @@ bool Sen69c::start(bool asc) {
     while (isBusy()) { pollLateStart(millis()); delay(1); }
     return ok_;
 }
+void Sen69c::discardPendingPoll() {
+    if (poll_phase_ == PollPhase::Idle) return;
+    const uint32_t now = millis();
+    if (!Sen6xTransport::due(now, due_ms_)) {
+        delay(due_ms_ - now);
+    }
+    poll_phase_ = PollPhase::Idle;
+}
 bool Sen69c::stop() {
     if (isBusy() || conditioning()) return false;
     if (!measuring_ && !state_unknown_) return true;
-    poll_phase_ = PollPhase::Idle;
+    discardPendingPoll();
     if (!Sen6xTransport::command(Stop)) {
         // A failed transfer may still have stopped the device. Request bounded
         // reinitialization through the manager instead of polling a stopped unit.
@@ -249,6 +279,7 @@ bool Sen69c::calibrateFRC(uint16_t reference, bool has_pressure, float pressure,
     if (!ok_ || isBusy() || !measuring_ || MonotonicClock::millis64() - start_ms_ < 180000 ||
         reference < 400 || reference > 5000 || (has_pressure && !std::isfinite(pressure))) return false;
     if (has_pressure) {
+        discardPendingPoll();
         const uint16_t hpa = pressureWord(pressure);
         if (!Sen6xTransport::write(Pressure, &hpa, 1)) return false;
         delay(20);
@@ -276,6 +307,16 @@ bool Sen69c::isCo2WarmupActive() const {
     return ok_ && measuring_ && !(status_ & (Co2Error|FanError)) && failures_ == 0 &&
            !co2_ready_ && MonotonicClock::millis64() - start_ms_ < Co2ConditioningMs + 2000;
 }
+bool Sen69c::startedWithin(uint32_t window_ms) const {
+    return ok_ && measuring_ &&
+           MonotonicClock::millis64() - start_ms_ < static_cast<int64_t>(window_ms);
+}
+bool Sen69c::hasClimateFault() const {
+    return failures_ >= 3 || (status_ & (FanError | RhtError | Co2Error));
+}
+bool Sen69c::hasPmFault() const {
+    return failures_ >= 3 || (status_ & (FanError | PmError));
+}
 bool Sen69c::isHchoWarmupActive() const {
     return ok_ && measuring_ && !hasHchoFault() && failures_ == 0 &&
            !hcho_last_ms_ && MonotonicClock::millis64() - gas_start_ms_ < HchoUnavailableMs + 2000;
@@ -293,8 +334,11 @@ void Sen69c::decodeValues(const uint16_t *w, SensorData &d) {
     d.pm4_valid = pm_ok && w[2] != 0xFFFF; d.pm4 = d.pm4_valid ? w[2]/10.0f : 0;
     d.pm10_valid = pm_ok && w[3] != 0xFFFF; d.pm10 = d.pm10_valid ? w[3]/10.0f : 0;
     d.pm_valid = d.pm1_valid || d.pm25_valid || d.pm4_valid || d.pm10_valid;
-    d.hum_valid = air_ok && !(status_ & (RhtError|Co2Error)) && w[4] != 0x7FFF;
-    d.humidity = d.hum_valid ? int16_t(w[4])/100.0f + humidity_offset_ : 0;
+    const int16_t rh_raw = static_cast<int16_t>(w[4]);
+    const float humidity = rh_raw / 100.0f + humidity_offset_;
+    d.hum_valid = air_ok && !(status_ & (RhtError|Co2Error)) &&
+                  rh_raw >= 0 && rh_raw <= 10000 && std::isfinite(humidity);
+    d.humidity = d.hum_valid ? std::clamp(humidity, 0.0f, 100.0f) : 0.0f;
     d.temp_valid = air_ok && !(status_ & (RhtError|Co2Error)) && w[5] != 0x7FFF;
     d.temperature = d.temp_valid ? int16_t(w[5])/200.0f + temp_offset_ - Config::BASE_TEMP_OFFSET -
                                     (temperature_applied_ ? applied_offset_ : 0) : 0;

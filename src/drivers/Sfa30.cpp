@@ -30,6 +30,11 @@ bool Sfa30::begin() {
     ok_ = true;
     measuring_ = false;
     measurement_state_unknown_ = sfa30StateUnknownAfterBoot();
+    measurement_started_ms_ = 0;
+    startup_sample_accepted_ = false;
+    startup_zero_seen_ = false;
+    probe_history_ = ProbeHistory::Unprobed;
+    late_first_response_ms_ = -1;
     data_valid_ = false;
     has_new_data_ = false;
     last_hcho_ppb_ = 0.0f;
@@ -79,7 +84,7 @@ void Sfa30::start() {
         LOGW(label(), "start aborted (%s)", errorCauseLabel());
         return;
     }
-    if (!writeCmd(Config::SFA3X_CMD_START)) {
+    if (!startMeasurement()) {
         ok_ = false;
         last_error_cause_ = ErrorCause::StartCommand;
         LOGW(label(), "start failed (%s)", errorCauseLabel());
@@ -181,7 +186,7 @@ CooperativeStart::Result Sfa30::pollLateStart(uint32_t now_ms) {
             }
             return CooperativeStart::Result::InProgress;
         case LateStartPhase::WriteStart:
-            if (!writeCmd(Config::SFA3X_CMD_START)) {
+            if (!startMeasurement()) {
                 last_error_cause_ = ErrorCause::StartCommand;
                 return finishLateStart(false);
             }
@@ -199,8 +204,16 @@ CooperativeStart::Result Sfa30::pollLateStart(uint32_t now_ms) {
 }
 
 bool Sfa30::isWarmupActive() const {
+    const auto now = MonotonicClock::millis64();
+    if (ok_ && measuring_ && startup_zero_seen_) {
+        // Once a startup zero is suppressed, follow this measurement run.
+        return waitingForFirstSample(now);
+    }
+    if (late_first_response_ms_ >= 0) {
+        return now - late_first_response_ms_ < Config::SFA30_POWERUP_SUPPRESS_MS;
+    }
     return boot_peripherals_may_have_lost_power &&
-           MonotonicClock::millis64() < Config::SFA30_POWERUP_SUPPRESS_MS;
+           now < Config::SFA30_POWERUP_SUPPRESS_MS;
 }
 
 bool Sfa30::stop() {
@@ -253,6 +266,11 @@ void Sfa30::poll() {
     status_ = Status::Ok;
     last_error_cause_ = ErrorCause::None;
     if (std::isfinite(hcho_ppb) && hcho_ppb >= 0.0f) {
+        if (hcho_ppb == 0.0f && waitingForFirstSample(MonotonicClock::millis64())) {
+            startup_zero_seen_ = true;
+            return;
+        }
+        startup_sample_accepted_ = true;
         last_hcho_ppb_ = hcho_ppb;
         data_valid_ = true;
         has_new_data_ = true;
@@ -403,9 +421,34 @@ bool Sfa30::ensureIdleBeforeStart() {
     return true;
 }
 
+bool Sfa30::startMeasurement() {
+    if (!writeCmd(Config::SFA3X_CMD_START)) {
+        return false;
+    }
+    measurement_started_ms_ = MonotonicClock::millis64();
+    startup_sample_accepted_ = false;
+    startup_zero_seen_ = false;
+    invalidate();
+    return true;
+}
+
+bool Sfa30::waitingForFirstSample(int64_t now_ms) const {
+    return !startup_sample_accepted_ &&
+           now_ms - measurement_started_ms_ < Config::SFA30_POWERUP_SUPPRESS_MS;
+}
+
 bool Sfa30::pingAddress() {
-    return aura_i2c_probe(Config::SENSOR_I2C_PORT, Config::SFA3X_ADDR,
-                          Config::SENSOR_I2C_TIMEOUT_MS) == ESP_OK;
+    const bool responded = aura_i2c_probe(Config::SENSOR_I2C_PORT, Config::SFA3X_ADDR,
+                                         Config::SENSOR_I2C_TIMEOUT_MS) == ESP_OK;
+    if (responded) {
+        if (probe_history_ == ProbeHistory::NoResponse) {
+            late_first_response_ms_ = MonotonicClock::millis64();
+        }
+        probe_history_ = ProbeHistory::Responded;
+    } else if (probe_history_ == ProbeHistory::Unprobed) {
+        probe_history_ = ProbeHistory::NoResponse;
+    }
+    return responded;
 }
 
 bool Sfa30::writeCmd(uint16_t cmd) {

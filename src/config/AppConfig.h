@@ -484,6 +484,7 @@ namespace Config {
     }
 
     constexpr uint32_t SEN66_START_DELAY_MS = 50;
+    constexpr uint32_t SEN66_FIRST_POLL_DELAY_MS = 1150; // First sample is ready about 1.1 s after Start.
     constexpr uint32_t SEN66_STOP_DELAY_MS = 1400;
     constexpr uint32_t SEN66_CMD_DELAY_MS = 20;
     constexpr uint32_t SEN66_ASC_SETTLE_DELAY_MS = 120;
@@ -506,6 +507,22 @@ namespace Config {
     constexpr uint32_t SEN66_VOC_STATE_SAVE_MS = 60UL * 60UL * 1000UL;
     constexpr size_t SEN66_VOC_STATE_LEN = 8;
     constexpr uint32_t SEN66_GAS_WARMUP_MS = 300UL * 1000UL;
+    // After every measurement start on a module that is already warm, the SEN6x
+    // reports temperature about 3 C high and humidity about 10 %RH low until its
+    // compensation engine has recognised the warm start (Sensirion, "SEN6x -
+    // Temperature Acceleration and Compensation Instructions", section 2.4.2).
+    // Bench logs sampled about once a minute: the 7-inch board was within
+    // 0.3 C and 1 %RH of its later level 81.3 s after estimated START.
+    // The 4.3-inch board was still 3.2 %RH low at 63.3 s and within those
+    // limits at 124.3 s. The 7-inch temperature rose another 0.18 C over
+    // the next ten minutes.
+    constexpr uint32_t SEN6X_CLIMATE_SETTLE_MS = 120UL * 1000UL;
+    // The display can wait up to three 1 s polls for the first valid temperature.
+    constexpr uint32_t SEN6X_CLIMATE_WARMUP_GRACE_MS = 3000;
+    // SEN6x datasheet, table 2: particle start-up time, "until a stable
+    // measurement is obtained". The first samples can also be a valid-looking 0.
+    constexpr uint32_t SEN6X_PM_STARTUP_MS = 30UL * 1000UL;
+    constexpr uint32_t SEN6X_PM_WARMUP_GRACE_MS = SEN6X_CLIMATE_WARMUP_GRACE_MS;
     constexpr float SEN66_TEMP_OFFSET_SLOPE = 0.0f;
     constexpr uint16_t SEN66_TEMP_OFFSET_TIME_S = 0;
     constexpr uint16_t SEN66_TEMP_OFFSET_SLOT = 0;
